@@ -18,7 +18,3 @@ opt-level = 3
 
 [profile.dev.package.risc0-circuit-rv32im]
 opt-level = 3
-
-
-
-

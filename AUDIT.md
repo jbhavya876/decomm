@@ -1,181 +1,67 @@
-# Decomm Security Audit
+# Decomm Security Audit & Hardening Log
 
-**Repository:** github.com/jbhavya876/decomm · branch `main`  
-**Reviewed commit:** `13012a8` (30 Jul 2026) — manual line-by-line review, full git history diff, live Solana devnet account read  
-**Fixes applied:** commit range covering all items below  
-**Reviewer:** Independent code review + Antigravity AI-assisted audit (25 Sep 2026)
-
----
-
-## Verdict
-
-A credible research prototype with real cryptography throughout.  Not a secure messenger.  Two historical critical bugs were found and patched by the author; six further findings have now been addressed in code.  One finding (D-04, KEM migration) is documented for a future hardening pass.
+**Repository:** `github.com/jbhavya876/decomm` · branch `main`  
+**Audit Passes:**
+1. Initial independent review at commit `13012a8` (`D-01` through `D-08`, historical `F-01`/`F-02`).
+2. v2 PQC-authentication & protocol hardening pass closing the remaining architectural gaps identified after the first remediation pass.
 
 ---
 
-## What was verified as real
+## Threat-Model Verdict (v2)
 
-| Component | Details |
-|-----------|---------|
-| Networking | TCP + Noise + Yamux via libp2p; GossipSub with `MessageAuthenticity::Signed` and `ValidationMode::Strict` |
-| Post-quantum KEM | Kyber1024 encapsulate/decapsulate via `pqcrypto-kyber 0.8.1` |
-| Message encryption | ChaCha20-Poly1305 with a fresh OS-RNG 96-bit nonce per message |
-| Zero-knowledge membership | `risc0-zkvm 3.0.5` with `disable-dev-mode` — dev-mode fake receipts are rejected |
-| ZK journal | Guest commits `(topic, root, sender_peer_id)` — all three are verified by the receiver |
-| On-chain anchoring | Anchor program `8P5tdCSpXPev51dhXRX7w7U7GvFSTc7Jfbt3c6UxyMhG`; account `F2vD6mCsHB18wbFqNYnwcRZTzV1K2i9eziTet4Tk6kg9` is live on devnet (owner-verified) |
-| Fail-closed start-up | Node refuses to start if Solana is unreachable or `DECOMM_MEMBER_SECRET` is not set |
+- **Confidentiality:** Post-quantum (`ML-KEM-1024` FIPS 203 + HKDF-SHA256 directional 256-bit keys + `ChaCha20-Poly1305` with deterministic counter nonces). Passive traffic recording resists harvest-now-decrypt-later attacks.
+- **Authentication:** Hybrid classical + post-quantum (`Ed25519 + ML-DSA-65` FIPS 204 over full KEM transcripts, with `SHA-256(mldsa65_pk)` bound inside the RISC Zero STARK journal). An active quantum adversary breaking Ed25519/X25519 cannot substitute a rogue ML-DSA-65 key unless they also possess a valid Merkle allowlist secret.
+- **Transport Framing:** Underlying `libp2p` TCP transport still uses Noise (`X25519`, classical) + signed GossipSub (`Ed25519`).
 
 ---
 
-## Fixed historical bugs (found and patched by author)
+## Fixed Historical Bugs (`b741e9c` -> `c529113`)
 
-### F-01 — Local root fallback allowed self-proving *(Critical · fixed in c529113)*
-
-**Vulnerable commit:** [b741e9c](https://github.com/jbhavya876/decomm/commit/b741e9c)
-
-`get_zk_circuit_variables()` in `merkle.rs` fell back to a root computed from the local tree when the Solana fetch failed.  The prover then proved membership against a root it had constructed itself, which no one had approved.
-
-**Fix (c529113):** The prover now uses a freshly fetched on-chain root or the previously cached on-chain root, and gives up if neither is available.  The local fallback is gone entirely.
+- **F-01 — Local root fallback allowed self-proving:** Removed local tree fallback when Solana RPC failed; prover uses only freshly fetched or previously verified on-chain roots.
+- **F-02 — Verifier discarded the journal root:** Receiver decodes and asserts exact equality against the locally anchored on-chain root.
 
 ---
 
-### F-02 — Verifier discarded the journal root *(Critical · fixed in c529113)*
+## Audit Findings & v2 Remediations
 
-**Vulnerable commit:** [b741e9c](https://github.com/jbhavya876/decomm/commit/b741e9c)
+### D-01 — Membership receipts replayable / unbound to sender *(Critical · FIXED)*
+- **Pass 1:** Guest committed `(topic, root, sender_peer_id)` and receiver verified `journal_peer_id == message.source`.
+- **v2 Upgrade:** Guest now commits `(topic, root, sender_peer_id, mldsa_pk_hash)` so the STARK also binds the sender's ML-DSA-65 KEM authentication key.
 
-The verifier decoded the journal as `(journal_topic, _)`, discarding the root.  Because the root is an input the prover chooses, anyone could build their own Merkle tree, prove membership in it, and be accepted.
+### D-02 — Hardcoded secret & 4-leaf demo fixture *(Critical · FIXED)*
+- **Pass 1:** Moved `DECOMM_MEMBER_SECRET` out of source into environment with fail-closed startup.
+- **v2 Upgrade:** Removed the hardcoded `["dummy-peer-0", member_secret, "dummy-peer-2", "dummy-peer-3"]` fixture from `host/src/merkle.rs`. Nodes now require a real witness (`--witness` / `DECOMM_WITNESS_PATH`) or public allowlist (`--allowlist` / `DECOMM_ALLOWLIST_PATH`) generated via `merkle_tool` for arbitrary $N \ge 1$ leaf counts.
 
-**Fix (c529113):** The verifier now decodes all committed values and rejects any proof whose journal root does not exactly match the locally anchored on-chain root.
+### D-03 / D1 (New) — Unauthenticated KEM & classical-only peer binding *(Critical · FIXED in v2)*
+- **Was:** `PqcPublicKeyShare` / `PqcCiphertextShare` relied solely on `libp2p` Noise (`X25519`) + GossipSub (`Ed25519`). A quantum adversary breaking X25519/Ed25519 could substitute KEM shares and MITM the session.
+- **v2 Fix (`host/src/identity.rs`, `host/src/protocol.rs`, `host/src/main.rs`, `methods/guest/src/main.rs`):**
+  - Ephemeral per-handshake `ML-KEM-1024` (FIPS 203) keys for per-session forward secrecy.
+  - Both KEM shares carry hybrid `(Ed25519, ML-DSA-65)` signatures over `(peer_id, share_bytes, transcript_hash)`.
+  - Transcript hashes bind both peer IDs, both ML-DSA-65 public keys, `kem_ek`, and `ciphertext`.
+  - `SHA-256(mldsa65_pk)` is committed inside the STARK journal and verified to match the active KEM session before authorization.
+  - Optional persistent hybrid identity supported via `--identity-file` / `DECOMM_IDENTITY_PATH`.
 
----
+### D-04 — Pre-standard, unmaintained `pqcrypto-kyber` & raw KDF *(Medium · FIXED in v2)*
+- Replaced unmaintained `pqcrypto-kyber 0.8.1` with pure-Rust NIST-standardized `fips203 0.5.0` (`ML-KEM-1024`) and `fips204 0.5.0` (`ML-DSA-65`).
+- HKDF-SHA256 keyed with `transcript_1` derives distinct `(session_id, i2r_key, r2i_key)`.
 
-## Open findings addressed in this audit pass
+### D-05 — No revocation path (`authorized_peers` insert-only) *(Medium · FIXED in v2)*
+- Replaced `HashSet<String>` with `HashMap<String, AuthorizedPeer>` tracking `(admitted_root, mldsa_pk_hash)`.
+- Added periodic Solana root refresh (`DECOMM_ROOT_REFRESH_SECS`, default `30s`) inside `main()`'s event loop, plus immediate sync when a rate-limited peer presents a valid STARK proof under a newer root. On root rotation, peers admitted under prior roots are immediately evicted from `authorized_peers` (blocking all chat), remaining valid peers re-prove against the new root over their active session, and un-renewed `PeerSession` keys are purged and zeroized once the `2 * DECOMM_ROOT_REFRESH_SECS` grace window expires.
 
-### D-01 — Membership receipts were replayable and not bound to the sender *(Critical · FIXED)*
+### D-06 — Replay protection, random nonces, and global `send_seq` reset *(Medium · FIXED in v2)*
+- **Pass 1:** Added `seq: u64` and `sender_id || seq_be` AAD.
+- **v2 Upgrade:**
+  - Replaced global `NodeIdentity.send_seq` with per-peer, per-session `PeerSession { session_id, tx_key, rx_key, send_seq, last_recv_seq }`. Restarts/re-handshakes establish a fresh `session_id` and directional keys so `seq = 1` is accepted without false replay drops, while cross-session replays fail both `session_id` and key verification.
+  - Replaced per-packet `OsRng` 96-bit nonces with deterministic counter nonces `[dir_tag, 0, 0, 0] || seq_be` under strictly separate directional keys (`i2r_key != r2i_key`).
+  - Moved `last_recv_seq` advancement strictly *after* AEAD decryption succeeds.
+  - Removed the `break;` in the outgoing `stdin` loop so all authorized peers receive individually encrypted packets.
 
-**Was:** `AuthPayload.peer_id` was a plain self-declared string.  The verifier accepted the receipt and then inserted the self-declared string into `authorized_peers`.  Anyone who captured a valid receipt could rebroadcast it with their own `peer_id` and be marked authorized.  The README's "replay-resistant authorization context" claim was not accurate.
+### D-07 — Merkle domain separation, Solana owner check & single-admin key *(Low/Medium · FIXED in v2)*
+- Retained `0x00`/`0x01` domain separation and Solana `account.owner == PROGRAM_ID` verification.
+- Upgraded `alterblock_contracts` `NetworkState` from a single `admin: Pubkey` to **M-of-N multi-admin governance** (`MAX_ADMINS = 5`, configurable `threshold`, `propose_root` + `approve_root`), keeping `current_merkle_root` at bytes `8..40` for binary read compatibility.
 
-**Fix applied:**
-- Guest now reads `sender_peer_id` as a public input and commits `(topic, root, sender_peer_id)` to the journal.
-- Host verifier decodes all three values and asserts `journal_peer_id == message.source.to_string()`, where `message.source` is the GossipSub-signed, Ed25519-authenticated sender identity.
-- Authorization is inserted under the authenticated source, never the self-declared field.
-
-**Files changed:** `methods/guest/src/main.rs`, `host/src/main.rs`, `host/src/protocol.rs`
-
----
-
-### D-02 — Member secret was public, so the ZK gate admitted anyone *(Critical · FIXED)*
-
-**Was:** `"alterblock-zk-secret"` was a string literal in `main.rs:70`; the four-leaf tree was built from literals in `merkle.rs:48-53`.  The root from those literals matched, byte for byte, the root in the live devnet account.  Anyone who cloned the repo could produce a valid membership proof.
-
-**Fix applied:**
-- `get_member_secret()` in `merkle.rs` reads `DECOMM_MEMBER_SECRET` from the environment and fails loudly at startup if it is absent or empty.
-- The hardcoded literal is gone from `main.rs` and from `merkle.rs`.
-- **Action required:** The current on-chain root is burned.  Call `update_root` with the root computed by `compute_root_for_secret(your_new_secret)` after setting a new private secret.
-
-**Files changed:** `host/src/merkle.rs`, `host/src/main.rs`
-
----
-
-### D-03 — Kyber handshake was unauthenticated, with one global session key *(High · FIXED)*
-
-**Was:** Kyber public keys and ciphertexts carried a self-declared `peer_id` that was never verified against the signing identity.  All handshakes overwrote a single `active_session_key` slot, so a third peer would silently replace the key established with the first peer.  Outgoing messages were encrypted before authorization was checked.
-
-**Fix applied:**
-- `NodeIdentity.session_keys` is now `HashMap<String, [u8; 32]>` — one entry per authenticated remote peer.
-- `PqcPublicKeyShare.peer_id` is verified against `message.source` before processing.
-- `PqcCiphertextShare.sender_peer_id` (new field) is verified against `message.source` before decapsulating.
-- Outgoing messages are sent only to peers that are both in `session_keys` and in `authorized_peers`.
-
-**Files changed:** `host/src/identity.rs`, `host/src/main.rs`, `host/src/protocol.rs`
-
----
-
-### D-04 — Pre-standard, unmaintained KEM and no key derivation *(Medium · PARTIALLY FIXED)*
-
-**Was:** `pqcrypto-kyber 0.8.1` is the round-3 submission, not FIPS 203 ML-KEM.  The upstream project is unmaintained.  The raw 32-byte KEM output was used directly as the ChaCha20-Poly1305 key with no KDF.
-
-**Fix applied (partial):**
-- HKDF-SHA256 (`hkdf = "0.12"`) is now applied over the raw KEM shared secret.  The HKDF info string binds both peer IDs and the Kyber ciphertext bytes, preventing cross-session key reuse.
-- `sha2 = "0.11.0"` (which does not exist on crates.io) corrected to `sha2 = "0.10"`.
-
-**Remaining task:** Migrate from `pqcrypto-kyber` to RustCrypto `ml-kem` (FIPS 203).  The two are not wire-compatible.  A hybrid X25519 + ML-KEM-1024 construction is the current deployment norm and would also fix the unauthenticated-handshake risk at the KEM layer.
-
----
-
-### D-05 — Revocation lag: authorized peers are never re-checked *(Medium · documented)*
-
-**Issue:** Peers admitted to `authorized_peers` stay there for the lifetime of the process.  After an admin rotates the on-chain root to revoke someone, already-running nodes keep trusting that peer.
-
-**Status:** Not patched in this pass.  Addressed by a timer that refreshes the anchored root and evicts peers whose admission root is no longer current.  Tracked as a future hardening task.
-
----
-
-### D-06 — No message replay protection *(Medium · FIXED)*
-
-**Was:** Each `SecureMessage` had a random nonce but no sequence number or associated data.  A captured ciphertext could be replayed and would decrypt and display again.
-
-**Fix applied:**
-- `SecureMessage` now includes `seq: u64`.
-- AEAD associated data = `sender_id_bytes || seq_be`, computed in both `encrypt` and `decrypt`.
-- The main loop tracks `peer_last_seq: HashMap<String, u64>` and drops any message whose seq is at or below the last accepted value from that sender.
-
-**Files changed:** `host/src/protocol.rs`, `host/src/main.rs`
-
----
-
-### D-07 — Merkle construction and Solana read hardening *(Low · FIXED)*
-
-**Was:** Leaf and node hashes used the same SHA-256 with no domain separation.  The Solana account was read without checking `account.owner`.  The Anchor discriminator was not validated.
-
-**Fix applied:**
-- `hash_leaf` prefixes `0x00`; `hash_node` prefixes `0x01` — consistent between host and guest.
-- `fetch_onchain_root()` now calls `client.get_account()` instead of `get_account_data()` and verifies `account.owner == PROGRAM_ID` before reading any bytes.
-- Non-zero discriminator check added.
-
-**Note:** Domain-separation changes the computed Merkle root.  The on-chain root must be rotated after deploying these changes (same action as D-02 above).
-
-**Files changed:** `host/src/merkle.rs`, `methods/guest/src/main.rs`
-
----
-
-### D-08 — Panics and unbounded work on network paths *(Low · FIXED)*
-
-**Was:** `unwrap()` / `expect()` inside `spawn_blocking` silently panicked, causing the ZK Visa to never be broadcast with no visible error.  All mutex locks used `unwrap()`.
-
-**Fix applied:**
-- `spawn_zk_auth_task` uses `map_err()` throughout and returns `Result<_, String>`.  Both the `Ok(Err(...))` and `Err(...)` (join panic) arms now print an error message.
-- Probe-logic paths return from the task rather than panicking the thread.
-
-**Remaining:** Rate-limiting STARK verification per source peer (receipt spam CPU-DoS) is not yet implemented.
-
----
-
-## Engineering gaps addressed
-
-| Gap | Status |
-|-----|--------|
-| `Cargo.lock` was git-ignored | Fixed — `Cargo.lock` now committed |
-| Dead Anchor scaffold (`constants.rs`, `error.rs`, `instructions/`, `state/`) | Deleted |
-| `sha2 = "0.11.0"` (non-existent) | Fixed to `"0.10"` |
-| No Rust unit tests | Added in `host/src/merkle.rs` and `host/src/protocol.rs` |
-| No CI | **Remaining task** — add `.github/workflows/ci.yml` |
-| No `SECURITY.md` | **Remaining task** |
-| README clone URL placeholder | **Remaining task** — update `<your-fork-or-repository-url>` |
-| Self-reported metrics lack a bench script | **Remaining task** |
-
----
-
-## Remediation plan (priority order)
-
-1. **Rotate the on-chain root** — set `DECOMM_MEMBER_SECRET` to a private value, compute the new root with `compute_root_for_secret`, and call `update_root` via Anchor.
-2. **Migrate KEM to `ml-kem`** (D-04) — replace `pqcrypto-kyber` with RustCrypto `ml-kem`; go hybrid X25519 + ML-KEM-1024.
-3. **Root refresh + revocation** (D-05) — periodic Solana account re-fetch; evict peers whose admission root is stale.
-4. **CI pipeline** — GitHub Actions: `cargo fmt --check`, `cargo clippy`, `cargo test`, `cargo audit`.
-5. **Rate-limit STARK verification** (D-08) — GossipSub message validator to drop repeated auth payloads from the same source before verification.
-6. **SECURITY.md** — responsible disclosure policy.
-7. **README** — fix clone URL, add `DECOMM_MEMBER_SECRET` setup instructions, add bench script.
-
----
-
-*Read-only review — no code was changed except as part of the described fixes.  Severity ratings reflect the code as deployed on devnet, not a production threat model.*
+### D-08 — Unbounded 244 KB receipt path & blocking verification DoS *(Medium · FIXED in v2)*
+- Tightened GossipSub `max_transmit_size` from `10 MB` to `512 KiB` and enforced matching bounded `bincode` deserialization (`with_limit(512 KiB)` + `reject_trailing_bytes()`) + explicit per-variant field bounds.
+- Offloaded `zkp_receipt.verify(METHOD_ID)` off the main swarm loop into `spawn_blocking` gated by a `Semaphore` (`MAX_CONCURRENT_STARK_VERIFICATIONS = 2`).
+- Added per-peer `AuthPayload` cooldown (`10s`) and exponential backoff on invalid proofs (`30s * 2^failures`).

@@ -33,10 +33,15 @@ fn main() {
     let expected_merkle_root: [u8; 32] = env::read();
 
     // D-01: The sender's libp2p PeerId is a public input committed to the
-    //       journal.  The verifier MUST check this against the authenticated
-    //       GossipSub message.source so that a valid receipt cannot be
-    //       re-broadcast with a different self-declared peer_id.
+    //       journal and matched against GossipSub message.source.
     let sender_peer_id: String = env::read();
+
+    // D1: SHA-256 digest of the sender's ML-DSA-65 (FIPS 204) public key.
+    //     Binding this hash inside the STARK journal prevents an active quantum
+    //     adversary who breaks Ed25519/X25519 from substituting a rogue
+    //     ML-DSA-65 key during the KEM handshake unless they also hold a valid
+    //     secret in the Merkle allowlist.
+    let mldsa_pk_hash: [u8; 32] = env::read();
 
     // -----------------------------------------------------------------------
     // 2. PRIVATE INPUTS
@@ -45,42 +50,45 @@ fn main() {
     // -----------------------------------------------------------------------
     let my_secret_password: String = env::read();
     let merkle_path: Vec<[u8; 32]> = env::read();
-    // true  → the sibling sits to the RIGHT of current_hash
-    // false → the sibling sits to the LEFT  of current_hash
+    // true  -> the sibling sits to the RIGHT of current_hash
+    // false -> the sibling sits to the LEFT  of current_hash
     let path_indices: Vec<bool> = env::read();
 
     if merkle_path.len() != path_indices.len() {
-        panic!("SEC-FAULT: Merkle path length ({}) != indices length ({}).",
-               merkle_path.len(), path_indices.len());
+        panic!(
+            "SEC-FAULT: Merkle path length ({}) != indices length ({}).",
+            merkle_path.len(),
+            path_indices.len()
+        );
     }
 
     // -----------------------------------------------------------------------
     // 3. GATEKEEPER: Merkle inclusion proof
     // -----------------------------------------------------------------------
-    // Step A: Hash the private secret to get the leaf commitment.
     let mut current_hash: [u8; 32] = hash_leaf(&my_secret_password);
 
-    // Step B: Traverse the Merkle path upward to reconstruct the root.
     for (sibling, is_right_sibling) in merkle_path.iter().zip(path_indices.iter()) {
         current_hash = if *is_right_sibling {
-            hash_node(&current_hash, sibling) // current | sibling
+            hash_node(&current_hash, sibling)
         } else {
-            hash_node(sibling, &current_hash) // sibling | current
+            hash_node(sibling, &current_hash)
         };
     }
 
-    // Step C: The reconstructed root must equal the approved on-chain root.
     if current_hash != expected_merkle_root {
-        panic!("Unauthorized: Merkle inclusion proof failed. \
-                Secret is not a member of the current allowlist.");
+        panic!(
+            "Unauthorized: Merkle inclusion proof failed. \
+             Secret is not a member of the current allowlist."
+        );
     }
 
     // -----------------------------------------------------------------------
     // 4. PUBLIC COMMITMENT
-    //    Commit ALL three values so the verifier can check each one.
+    //    Commit all four values so the verifier can enforce every binding:
     //    - topic:          prevents cross-topic receipt replay
     //    - root:           prevents stale/forged credential acceptance
-    //    - sender_peer_id: D-01 fix — binds the proof to a specific sender
+    //    - sender_peer_id: binds proof to authenticated GossipSub source
+    //    - mldsa_pk_hash:  binds proof to the peer's ML-DSA-65 KEM auth key
     // -----------------------------------------------------------------------
-    env::commit(&(topic, expected_merkle_root, sender_peer_id));
+    env::commit(&(topic, expected_merkle_root, sender_peer_id, mldsa_pk_hash));
 }

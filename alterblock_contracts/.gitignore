@@ -5,8 +5,13 @@ target
 node_modules
 test-ledger
 .yarn
+.env
+.env.*
+*.key
+*.pem
 *keypair*.json
 *id.json
+*identity*.json
 yarn-error.log*
 npm-debug.log*
 

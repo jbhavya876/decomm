@@ -1,63 +1,97 @@
+use bincode::Options;
 use chacha20poly1305::{
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+    aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Key, Nonce,
 };
 use risc0_zkvm::Receipt;
 use serde::{Deserialize, Serialize};
 
+/// Tight GossipSub & bincode payload cap (512 KiB).
+/// A genuine composite RISC Zero STARK receipt is ~245 KB; 512 KB provides
+/// headroom while preventing multi-MB allocation DoS attacks.
+pub const MAX_WIRE_PAYLOAD_BYTES: usize = 512 * 1024;
+pub const MAX_CHAT_CIPHERTEXT_BYTES: usize = 64 * 1024;
+pub const MAX_ED25519_SIG_BYTES: usize = 128;
+
 // ---------------------------------------------------------------------------
-// Wire message types
+// Bounded wire codec (consistent across sender & receiver)
 // ---------------------------------------------------------------------------
 
-/// Broadcast by the KEM initiator: their Kyber1024 public key.
-///
-/// D-03: `peer_id` must match the authenticated GossipSub `message.source`;
-/// the receiver verifies this before processing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PqcPublicKeyShare {
-    /// The sender's libp2p PeerId string.  Verified against `message.source`.
-    pub peer_id: String,
-    pub public_key_bytes: Vec<u8>,
+fn wire_options() -> impl Options {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_WIRE_PAYLOAD_BYTES as u64)
+        .reject_trailing_bytes()
 }
 
-/// Sent by the KEM responder back to the initiator: the Kyber ciphertext.
-///
-/// D-03: `sender_peer_id` added so the initiator can verify the CT source
-/// against `message.source` and use it as the HKDF transcript binding.
+pub fn wire_encode(payload: &NetworkPayload) -> Result<Vec<u8>, String> {
+    wire_options()
+        .serialize(payload)
+        .map_err(|e| format!("Wire serialization failed: {e}"))
+}
+
+pub fn wire_decode(bytes: &[u8]) -> Result<NetworkPayload, String> {
+    if bytes.len() > MAX_WIRE_PAYLOAD_BYTES {
+        return Err(format!(
+            "Payload size {} exceeds cap of {} bytes",
+            bytes.len(),
+            MAX_WIRE_PAYLOAD_BYTES
+        ));
+    }
+    wire_options()
+        .deserialize::<NetworkPayload>(bytes)
+        .map_err(|e| format!("Bounded deserialization failed: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Wire message types (v2: hybrid-authenticated PQC + deterministic nonces)
+// ---------------------------------------------------------------------------
+
+/// Broadcast by the KEM initiator: their ML-KEM-1024 encapsulation key
+/// hybrid-signed with Ed25519 + ML-DSA-65 over `(peer_id, kem_ek_bytes, transcript_hash)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PqcPublicKeyShare {
+    pub peer_id: String,
+    pub target_peer_id: String,
+    pub mldsa_pk_bytes: Vec<u8>,
+    pub kem_ek_bytes: Vec<u8>,
+    pub transcript_hash: [u8; 32],
+    pub ed25519_sig: Vec<u8>,
+    pub mldsa_sig: Vec<u8>,
+}
+
+/// Sent by the KEM responder back to the initiator: the ML-KEM-1024 ciphertext
+/// hybrid-signed with Ed25519 + ML-DSA-65 over `(sender_peer_id, ciphertext_bytes, transcript_hash)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PqcCiphertextShare {
-    /// The responder's (sender's) libp2p PeerId string.
     pub sender_peer_id: String,
-    /// The intended recipient's PeerId string.
     pub target_peer_id: String,
+    pub mldsa_pk_bytes: Vec<u8>,
     pub ciphertext_bytes: Vec<u8>,
+    pub transcript_hash: [u8; 32],
+    pub ed25519_sig: Vec<u8>,
+    pub mldsa_sig: Vec<u8>,
 }
 
 /// Zero-knowledge membership receipt, broadcast after the KEM handshake.
 ///
-/// `display_peer_id` is **informational only** — authorization is based
-/// solely on the PeerId committed inside the ZK journal.  See D-01.
+/// `display_peer_id` is informational only — authorization uses the PeerId and
+/// ML-DSA-65 key hash committed inside the verified STARK journal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthPayload {
-    /// For display/logging only.  Do not use for access control.
     pub display_peer_id: String,
     pub zkp_receipt: Receipt,
 }
 
-/// An encrypted chat message.
-///
-/// D-06: Includes a `seq` field that is incorporated into the AEAD associated
-/// data together with the sender's PeerId string.  The receiver should reject
-/// any `seq` at or below the last accepted value from that sender.
+/// An encrypted chat message using directional keys, a deterministic counter
+/// nonce derived from `(sender_is_initiator, seq)`, and session-bound AAD.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecureMessage {
+    pub session_id: [u8; 32],
     pub ciphertext: Vec<u8>,
-    pub nonce: Vec<u8>,
-    /// Monotonically increasing sequence number.  Part of the AEAD AD.
     pub seq: u64,
 }
 
-/// The top-level discriminated union of all messages on the GossipSub topic.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum NetworkPayload {
     PublicKeyShare(PqcPublicKeyShare),
@@ -67,63 +101,74 @@ pub enum NetworkPayload {
 }
 
 // ---------------------------------------------------------------------------
-// SecureMessage implementation
+// SecureMessage implementation (directional keys + deterministic counter nonce)
 // ---------------------------------------------------------------------------
 
 impl SecureMessage {
-    /// Encrypt `plaintext` under `session_key`.
+    /// Encrypt `plaintext` under directional `tx_key` using a deterministic 96-bit
+    /// counter nonce `[dir_tag, 0, 0, 0] || seq.to_be_bytes()`.
     ///
-    /// Associated data (AEAD AD) = `sender_id` bytes || `seq` as big-endian u64.
-    /// This binds the ciphertext to a specific sender and a specific message
-    /// position so that:
-    ///   - A ciphertext cannot be re-attributed to a different sender.
-    ///   - A replayed ciphertext will fail decryption with the wrong seq.
+    /// Associated data (AEAD AD) = `sender_id_bytes || session_id || seq_be`.
     pub fn encrypt(
         plaintext: &str,
-        session_key: &[u8; 32],
+        tx_key: &[u8; 32],
         sender_id: &str,
+        session_id: &[u8; 32],
+        sender_is_initiator: bool,
         seq: u64,
-    ) -> Self {
-        let key = Key::from_slice(session_key);
-        let cipher = ChaCha20Poly1305::new(key);
-        let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    ) -> Result<Self, &'static str> {
+        if seq == 0 {
+            return Err("Sequence number must be >= 1.");
+        }
+        if plaintext.len() + 16 > MAX_CHAT_CIPHERTEXT_BYTES {
+            return Err("Message exceeds maximum chat payload size.");
+        }
 
-        let aad = build_aad(sender_id, seq);
+        let key = Key::from_slice(tx_key);
+        let cipher = ChaCha20Poly1305::new(key);
+        let nonce_bytes = build_counter_nonce(sender_is_initiator, seq);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let aad = build_aad(sender_id, session_id, seq);
         let payload = Payload {
             msg: plaintext.as_bytes(),
             aad: &aad,
         };
 
-        // Encryption can only fail if the key or nonce have wrong sizes, which
-        // are compile-time constants here — so this panic is unreachable.
-        let ciphertext = cipher.encrypt(&nonce, payload).expect("Encryption failed");
+        let ciphertext = cipher.encrypt(nonce, payload).map_err(|_| "Encryption failed.")?;
 
-        Self {
+        Ok(Self {
+            session_id: *session_id,
             ciphertext,
-            nonce: nonce.to_vec(),
             seq,
-        }
+        })
     }
 
-    /// Decrypt this message, verifying the AEAD tag.
-    ///
-    /// The caller must supply `sender_id` so the associated data can be
-    /// reconstructed.  A tampered ciphertext, a wrong sender_id, or a
-    /// mis-matched seq all cause authentication failure.
+    /// Decrypt this message under directional `rx_key`, verifying `session_id`,
+    /// deterministic nonce, and AEAD tag.
     pub fn decrypt(
         &self,
-        session_key: &[u8; 32],
+        rx_key: &[u8; 32],
         sender_id: &str,
+        expected_session_id: &[u8; 32],
+        sender_is_initiator: bool,
     ) -> Result<String, &'static str> {
-        let key = Key::from_slice(session_key);
-        let cipher = ChaCha20Poly1305::new(key);
-
-        if self.nonce.len() != 12 {
-            return Err("Malformed nonce length.");
+        if self.seq == 0 {
+            return Err("Invalid zero sequence number.");
         }
-        let nonce = Nonce::from_slice(&self.nonce);
+        if self.session_id != *expected_session_id {
+            return Err("Session ID mismatch — stale or cross-session message.");
+        }
+        if self.ciphertext.len() > MAX_CHAT_CIPHERTEXT_BYTES {
+            return Err("Ciphertext exceeds maximum allowed length.");
+        }
 
-        let aad = build_aad(sender_id, self.seq);
+        let key = Key::from_slice(rx_key);
+        let cipher = ChaCha20Poly1305::new(key);
+        let nonce_bytes = build_counter_nonce(sender_is_initiator, self.seq);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let aad = build_aad(sender_id, &self.session_id, self.seq);
         let payload = Payload {
             msg: self.ciphertext.as_ref(),
             aad: &aad,
@@ -132,14 +177,24 @@ impl SecureMessage {
         match cipher.decrypt(nonce, payload) {
             Ok(plaintext_bytes) => Ok(String::from_utf8_lossy(&plaintext_bytes).into_owned()),
             Err(_) => Err("Decryption failed: invalid key, tampered ciphertext, \
-                           wrong sender_id, or replayed message."),
+                           wrong sender_id, wrong session, or replayed message."),
         }
     }
 }
 
-/// Build the AEAD associated data: `sender_id_bytes || seq_be`.
-fn build_aad(sender_id: &str, seq: u64) -> Vec<u8> {
-    let mut aad = sender_id.as_bytes().to_vec();
+/// Deterministic 96-bit ChaCha20-Poly1305 nonce: `[dir_tag, 0, 0, 0] || seq_be`.
+fn build_counter_nonce(sender_is_initiator: bool, seq: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[0] = if sender_is_initiator { 0x01 } else { 0x02 };
+    nonce[4..12].copy_from_slice(&seq.to_be_bytes());
+    nonce
+}
+
+/// AEAD associated data: `sender_id_bytes || session_id || seq_be`.
+fn build_aad(sender_id: &str, session_id: &[u8; 32], seq: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(sender_id.len() + 32 + 8);
+    aad.extend_from_slice(sender_id.as_bytes());
+    aad.extend_from_slice(session_id);
     aad.extend_from_slice(&seq.to_be_bytes());
     aad
 }
@@ -152,54 +207,69 @@ fn build_aad(sender_id: &str, seq: u64) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn test_key() -> [u8; 32] {
+    fn test_key_a() -> [u8; 32] {
         [0x42u8; 32]
+    }
+
+    fn test_sid() -> [u8; 32] {
+        [0x99u8; 32]
     }
 
     #[test]
     fn encrypt_decrypt_round_trip() {
-        let key = test_key();
-        let msg = SecureMessage::encrypt("hello, world", &key, "peer-alice", 1);
-        let plaintext = msg.decrypt(&key, "peer-alice").expect("should decrypt");
+        let key = test_key_a();
+        let sid = test_sid();
+        let msg = SecureMessage::encrypt("hello, world", &key, "peer-alice", &sid, true, 1).unwrap();
+        let plaintext = msg.decrypt(&key, "peer-alice", &sid, true).expect("should decrypt");
         assert_eq!(plaintext, "hello, world");
     }
 
     #[test]
     fn wrong_sender_id_fails_decryption() {
-        let key = test_key();
-        let msg = SecureMessage::encrypt("secret", &key, "peer-alice", 1);
-        let result = msg.decrypt(&key, "peer-mallory");
-        assert!(result.is_err(), "wrong sender_id must fail AEAD verification");
+        let key = test_key_a();
+        let sid = test_sid();
+        let msg = SecureMessage::encrypt("secret", &key, "peer-alice", &sid, true, 1).unwrap();
+        assert!(msg.decrypt(&key, "peer-mallory", &sid, true).is_err());
     }
 
     #[test]
-    fn wrong_seq_fails_decryption() {
-        let key = test_key();
-        let mut msg = SecureMessage::encrypt("secret", &key, "peer-alice", 5);
-        // Tamper with the seq field so the receiver reconstructs wrong AAD.
+    fn wrong_seq_or_zero_seq_fails_decryption() {
+        let key = test_key_a();
+        let sid = test_sid();
+        assert!(SecureMessage::encrypt("secret", &key, "peer-alice", &sid, true, 0).is_err());
+
+        let mut msg = SecureMessage::encrypt("secret", &key, "peer-alice", &sid, true, 5).unwrap();
         msg.seq = 6;
-        let result = msg.decrypt(&key, "peer-alice");
-        assert!(result.is_err(), "modified seq must fail AEAD verification");
+        assert!(msg.decrypt(&key, "peer-alice", &sid, true).is_err());
     }
 
     #[test]
-    fn wrong_key_fails_decryption() {
+    fn wrong_session_id_or_direction_fails_decryption() {
+        let key = test_key_a();
+        let sid_1 = test_sid();
+        let sid_2 = [0xAAu8; 32];
+        let msg = SecureMessage::encrypt("secret", &key, "peer-alice", &sid_1, true, 1).unwrap();
+        assert!(msg.decrypt(&key, "peer-alice", &sid_2, true).is_err());
+        assert!(msg.decrypt(&key, "peer-alice", &sid_1, false).is_err());
+    }
+
+    #[test]
+    fn wrong_key_and_tampered_ciphertext_fail_decryption() {
         let key_a = [0x01u8; 32];
         let key_b = [0x02u8; 32];
-        let msg = SecureMessage::encrypt("secret", &key_a, "peer-alice", 1);
-        let result = msg.decrypt(&key_b, "peer-alice");
-        assert!(result.is_err(), "wrong key must fail decryption");
-    }
+        let sid = test_sid();
+        let mut msg = SecureMessage::encrypt("secret", &key_a, "peer-alice", &sid, false, 1).unwrap();
+        assert!(msg.decrypt(&key_b, "peer-alice", &sid, false).is_err());
 
-    #[test]
-    fn tampered_ciphertext_fails_decryption() {
-        let key = test_key();
-        let mut msg = SecureMessage::encrypt("secret", &key, "peer-alice", 1);
-        // Flip a bit in the ciphertext.
         if let Some(b) = msg.ciphertext.get_mut(0) {
             *b ^= 0xff;
         }
-        let result = msg.decrypt(&key, "peer-alice");
-        assert!(result.is_err(), "tampered ciphertext must fail AEAD verification");
+        assert!(msg.decrypt(&key_a, "peer-alice", &sid, false).is_err());
+    }
+
+    #[test]
+    fn wire_decode_enforces_size_limit() {
+        let oversized = vec![0u8; MAX_WIRE_PAYLOAD_BYTES + 1];
+        assert!(wire_decode(&oversized).is_err());
     }
 }

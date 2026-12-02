@@ -21,13 +21,17 @@ test-ledger/
 yarn-error.log*
 npm-debug.log*
 
-# Environment, Wallets & Private Secrets (CRITICAL)
+# Environment, Wallets, Runtime Identities & Private Secrets (CRITICAL)
 .env
 .env.*
 *.key
 *.keystore
 *keypair*.json
 *id.json
+*identity*.json
+witness_*.json
+secrets*.txt
+allowlist/
 *.pem
 
 # Preserve project configuration JSON files
