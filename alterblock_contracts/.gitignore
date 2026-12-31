@@ -12,6 +12,9 @@ test-ledger
 *keypair*.json
 *id.json
 *identity*.json
+witness_*.json
+secrets*.txt
+allowlist/
 yarn-error.log*
 npm-debug.log*
 

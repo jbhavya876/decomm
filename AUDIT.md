@@ -65,3 +65,17 @@
 - Tightened GossipSub `max_transmit_size` from `10 MB` to `512 KiB` and enforced matching bounded `bincode` deserialization (`with_limit(512 KiB)` + `reject_trailing_bytes()`) + explicit per-variant field bounds.
 - Offloaded `zkp_receipt.verify(METHOD_ID)` off the main swarm loop into `spawn_blocking` gated by a `Semaphore` (`MAX_CONCURRENT_STARK_VERIFICATIONS = 2`).
 - Added per-peer `AuthPayload` cooldown (`10s`) and exponential backoff on invalid proofs (`30s * 2^failures`).
+
+---
+
+## Known Boundaries & Remaining Open Items
+
+These boundaries are intentional or not yet closed in v2 and should not be overstated:
+
+1. **Classical `libp2p` transport framing:** TCP sessions still run Noise (`X25519`, classical) and signed GossipSub (`Ed25519`). Post-quantum confidentiality (`ML-KEM-1024`) and hybrid authentication (`Ed25519 + ML-DSA-65` bound to the STARK journal) operate at the application layer, not inside `libp2p` Noise itself.
+2. **Devnet state is still v1 (72 bytes):** Program `8P5tdCSpXPev51dhXRX7w7U7GvFSTc7Jfbt3c6UxyMhG` is live on Devnet and owns `F2vD6mCsHB18wbFqNYnwcRZTzV1K2i9eziTet4Tk6kg9`, whose account length is `72` bytes (v1 single-admin layout: `8` discriminator + `32` root + `32` admin). The host remains read-compatible (`&data[8..40]`), but the v2 **240-byte M-of-N** program has only been verified on localnet and has not yet been upgraded and re-initialized on Devnet (a fresh v2 `NetworkState` account must be initialized rather than overwriting the 72-byte account).
+3. **Immutable admin set & single-slot proposals (`lib.rs`):** `initialize` fixes `admins` and `threshold` with no on-chain admin-rotation or threshold-update instruction. Only one `pending_root` exists at a time: any admin calling `propose_root` overwrites an uncommitted proposal and resets `approvals`, with no expiry or cancellation instruction.
+4. **Trusted RPC & polling-window revocation:** `fetch_onchain_root` relies on the configured `SOLANA_RPC_URL` (default `finalized` commitment) without light-client verification of Solana consensus proofs. Revocation takes effect on the next `DECOMM_ROOT_REFRESH_SECS` poll (default `30s`) plus finality latency (or sooner when a peer presents a valid proof for the rotated root).
+5. **Sybil & metadata limits:** Per-peer cooldowns and `Semaphore(2)` bound verification per `PeerId`, but there is no global verification rate limit across many distinct Sybil `PeerId`s, and composite STARK receipts are ~244 KB uncompressed (with observable peer IPs, `PeerId`s, timing, and packet sizes).
+6. **Key storage & secret lifecycle:** Opt-in `--identity-file` stores `Ed25519` and `ML-DSA-65` private keys as plaintext hex JSON (protected only by OS file permissions); ephemeral mode is the default. Compromised member secrets require an M-of-N root rotation and out-of-band witness redistribution.
+7. **No external formal audit:** All findings above reflect internal review, design critique, unit/localnet Anchor tests, and live two-node E2E verification — not a third-party audit.

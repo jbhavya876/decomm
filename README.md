@@ -25,8 +25,8 @@ Peers discover one another over `libp2p` GossipSub, establish per-session direct
 
 | Metric / Constraint | Observed Value | Notes |
 | --- | ---: | --- |
-| **zkVM Guest Execution** | `3.13 – 3.82 ms` | RISC-V emulator trace capture (`--release`, WSL2 CPU-only) |
-| **STARK Proving (CPU)** | `~20.03 s` | Unmocked local CPU composite STARK generation (`--release`, `disable-dev-mode`) |
+| **zkVM Guest Execution** | `10.54 – 13.81 ms` | v2 `--release`, WSL2 CPU-only (2 concurrent nodes); v1 demo screenshots: `3.13 – 3.82 ms` |
+| **STARK Proving (CPU)** | `~109 s` mutual (2 nodes) | Unmocked v2 `disable-dev-mode` with 2 concurrent provers on 3.7 GiB RAM + swap *(v1 single: `~20 s`)* |
 | **ZK Visa Payload** | `~244.5 KB` | Uncompressed composite STARK receipt; wire limit tightly capped at `512 KiB` |
 | **Proof Verification** | `< 100 ms` | Semaphore-bounded (`max 2` concurrent) off-loop `spawn_blocking` verification + `10 s` cooldown |
 | **Revocation Polling** | `30 s` default | Configurable via `DECOMM_ROOT_REFRESH_SECS`; rotation evicts stale peers & purges un-renewed keys |
@@ -37,7 +37,7 @@ Peers discover one another over `libp2p` GossipSub, establish per-session direct
 ## Architecture
 
 ```text
-                Solana (Anchor Program: 8P5tdC...UxyMhG | M-of-N Governance)
+                Solana (Anchor Program: 8P5tdCSpXPev51dhXRX7w7U7GvFSTc7Jfbt3c6UxyMhG | M-of-N)
                     NetworkState (`current_merkle_root` @ bytes 8..40)
                                           │
                   owner-checked startup + │ periodic refresh (`30 s`)
@@ -60,7 +60,7 @@ Peers discover one another over `libp2p` GossipSub, establish per-session direct
 
 ## Live Two-Node Demo
 
-Two nodes establishing TCP + Noise links, completing the PQC KEM handshake, verifying real RISC Zero STARK ZK Visas (`3.78 ms` / `3.13 ms` guest execution), and exchanging authenticated E2EE messages:
+Two nodes establishing TCP + Noise links, completing the PQC KEM handshake, verifying real RISC Zero STARK ZK Visas (`3.78 ms` / `3.13 ms` guest execution), and exchanging authenticated E2EE messages *(captured from the v1 demo run before the FIPS 203/204 rename; v2 uses `ML-KEM-1024` + `Ed25519 + ML-DSA-65` and logs `Hybrid-PQC & ZK E2EE`)*:
 
 **KEM Initiator (Listener)**
 ![Decomm KEM Initiator Demo](assets/demo-initiator.jpg)
@@ -144,6 +144,8 @@ Once both nodes log `ZK Visa accepted! Peer ... is hybrid-PQC & ZK authorized.`,
 | `DECOMM_PROGRAM_ID` | `8P5tdCSpXPev51dhXRX7w7U7GvFSTc7Jfbt3c6UxyMhG` | Expected owning Anchor program ID (owner-verified before reading) |
 | `SOLANA_KEYPAIR_PATH` | `~/.config/solana/id.json` | Admin wallet keypair path (used only by `update_root`) |
 
+> **Devnet State Note:** Program `8P5tdCSpXPev51dhXRX7w7U7GvFSTc7Jfbt3c6UxyMhG` is live on Devnet owning `F2vD6mCsHB18wbFqNYnwcRZTzV1K2i9eziTet4Tk6kg9` (72-byte v1 single-admin layout, read-compatible at bytes `8..40`). The v2 240-byte M-of-N program is verified on localnet and requires upgrading on Devnet plus initializing a fresh v2 `NetworkState` account (see [`AUDIT.md`](AUDIT.md)).
+
 ---
 
 ## Repository Layout
@@ -155,7 +157,7 @@ Once both nodes log `ZK Visa accepted! Peer ... is hybrid-PQC & ZK authorized.`,
 | [`host/src/bin/update_root.rs`](host/src/bin/update_root.rs) | Governance CLI supporting `propose`, `approve`, and `update` on Solana |
 | [`methods/`](methods) & [`methods/guest/`](methods/guest) | RISC Zero zkVM guest verifying Merkle inclusion and committing `(topic, root, peer_id, mldsa_pk_hash)` |
 | [`alterblock_contracts/`](alterblock_contracts) | Solana Anchor program (`initialize`, `propose_root`, `approve_root`, `update_root`) & Mocha suite |
-| [`AUDIT.md`](AUDIT.md) | Security audit report, verified threat-model fixes, and remediation log |
+| [`AUDIT.md`](AUDIT.md) | Security audit report, remediations, and explicit known boundaries |
 
 ---
 
@@ -173,7 +175,9 @@ SOLANA_RPC_URL=https://api.devnet.solana.com cargo test -p p2p-chat -- --ignored
 
 # Anchor M-of-N smart-contract unit tests & local validator suite
 cargo test --manifest-path alterblock_contracts/Cargo.toml
-cd alterblock_contracts && yarn install && anchor test
+cd alterblock_contracts && yarn install && anchor build
+# Using the program's deploy keypair (or preload target/deploy/alterblock_contracts.so via --bpf-program 8P5td...):
+anchor test --skip-build --skip-local-validator --skip-deploy
 ```
 
 ---

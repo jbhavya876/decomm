@@ -6,10 +6,10 @@ resolution = true
 skip-lint = false
 
 [programs.localnet]
-alterblock_contracts = "BG3beAeCStRxXspt2NbyrfgWR6HTq4BwvfhaEPmWQop8"
+alterblock_contracts = "8P5tdCSpXPev51dhXRX7w7U7GvFSTc7Jfbt3c6UxyMhG"
 
 [programs.devnet]
-alterblock_contracts = "BG3beAeCStRxXspt2NbyrfgWR6HTq4BwvfhaEPmWQop8"
+alterblock_contracts = "8P5tdCSpXPev51dhXRX7w7U7GvFSTc7Jfbt3c6UxyMhG"
 
 [registry]
 url = "https://api.apr.dev"

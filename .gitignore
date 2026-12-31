@@ -51,8 +51,12 @@ allowlist/
 # Logs & Temporary Files
 *.log
 /tmp/
+*-ledger/
+decomm-target/
+*.receipt
 
 # OS Artifacts
 .DS_Store
 Thumbs.db
-desktop.ini
+desktop.ini
+

@@ -1,7 +1,7 @@
 import * as anchor from "@coral-xyz/anchor";
 import { Program } from "@coral-xyz/anchor";
 import { AlterblockContracts } from "../target/types/alterblock_contracts";
-import { Keypair, LAMPORTS_PER_SOL, SystemProgram } from "@solana/web3.js";
+import { Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
 import assert from "assert";
 
 describe("alterblock_contracts (M-of-N Governance)", () => {
@@ -27,7 +27,6 @@ describe("alterblock_contracts (M-of-N Governance)", () => {
       .accounts({
         networkState: singleAdminStateKp.publicKey,
         payer: provider.wallet.publicKey,
-        systemProgram: SystemProgram.programId,
       })
       .signers([singleAdminStateKp])
       .rpc();
@@ -67,7 +66,6 @@ describe("alterblock_contracts (M-of-N Governance)", () => {
       .accounts({
         networkState: multiAdminStateKp.publicKey,
         payer: admin1,
-        systemProgram: SystemProgram.programId,
       })
       .signers([multiAdminStateKp])
       .rpc();

@@ -1,6 +1,6 @@
 use anchor_lang::prelude::*;
 
-declare_id!("BG3beAeCStRxXspt2NbyrfgWR6HTq4BwvfhaEPmWQop8");
+declare_id!("8P5tdCSpXPev51dhXRX7w7U7GvFSTc7Jfbt3c6UxyMhG");
 
 pub const MAX_ADMINS: usize = 5;
 
